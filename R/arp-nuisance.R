@@ -199,7 +199,73 @@
   base::return(base::list(vlo = vlo, vup = vup))
 }
 
-.test_delta_lp_fn <- function(y_T, X_T, sigma) {
+.eta_lp_new <- function(X_T, sigma, b, ...) {
+  # Builds the linear program
+  #   min_{eta, delta} eta
+  #     s.t. -(sqrt(diag(sigma)), X_T) (eta, delta)' <= b
+  # that .test_delta_lp_fn and .compute_least_favorable_cv solve (b = -y_T).
+  # Arguments in ... are passed to lp.control (e.g. timeout).
+  dimDelta = base::dim(X_T)[2] # dimension of delta
+  sdVec = base::sqrt(base::diag(sigma)) # standard deviation of y_T elements
+
+  # Define objective function
+  f = base::c(1, base::rep(0, dimDelta))
+
+  # Define linear constraint
+  C = -base::cbind(sdVec, X_T)
+
+  # Define linear program using lpSolveAPI
+  linprog = lpSolveAPI::make.lp(nrow = 0, ncol = base::length(f))
+  lpSolveAPI::set.objfn(linprog, f)
+  for (r in 1:base::dim(C)[1]) {
+    lpSolveAPI::add.constraint(linprog, xt = base::c(C[r,]), type = "<=", rhs = b[r])
+  }
+  lpSolveAPI::set.bounds(linprog, lower = base::rep(-Inf, base::length(f)), columns = 1:base::length(f))
+
+  # Solve linear program using dual simplex
+  lpSolveAPI::lp.control(linprog, sense = "min", simplextype="dual", pivoting = "dantzig", verbose="neutral", ...)
+  base::return(linprog)
+}
+
+.eta_lp_reusable <- function(X_T, sigma, ...) {
+  # Builds the linear program once, to be solved for many right-hand sides by .eta_lp_solve.
+  # Over a grid of theta values, and over the simulation draws behind the least-favorable
+  # critical value, only the right-hand side changes, and building a new program each time
+  # costs more than solving it.
+  #
+  # The program is solved once here, before it is used: in lpSolveAPI the first solve of a
+  # program and a later solve of the same program can differ slightly (within the solver's
+  # tolerance). After this first solve, the answer for a right-hand side does not depend on
+  # which right-hand sides were solved before it.
+  linprog = .eta_lp_new(X_T, sigma, b = base::rep(0, base::dim(X_T)[1]), ...)
+  lpSolveAPI::solve.lpExtPtr(linprog)
+  base::return(linprog)
+}
+
+.eta_lp_solve <- function(X_T, sigma, b, linprog = NULL, ...) {
+  # Solves the linear program of .eta_lp_new for right-hand side b.
+  #
+  # If linprog (the output of .eta_lp_reusable for the same X_T and sigma) is supplied, its
+  # right-hand side is replaced and it is solved again from the default basis. If it is not
+  # supplied, or if that solve fails, a new program is built and solved, as before.
+  #
+  # Outputs: list with elements
+  #   linprog    = the solved program
+  #   error_flag = status returned by the solver (0 if solved)
+  error_flag = 1
+  if (!base::is.null(linprog)) {
+    lpSolveAPI::set.rhs(linprog, b)
+    lpSolveAPI::set.basis(linprog, default = TRUE)
+    error_flag = lpSolveAPI::solve.lpExtPtr(linprog)
+  }
+  if (error_flag != 0) {
+    linprog = .eta_lp_new(X_T, sigma, b, ...)
+    error_flag = lpSolveAPI::solve.lpExtPtr(linprog)
+  }
+  base::return(base::list(linprog = linprog, error_flag = error_flag))
+}
+
+.test_delta_lp_fn <- function(y_T, X_T, sigma, linprog = NULL) {
   # Returns the value of eta that solves
   #   min_{eta, delta} eta
   #     s.t. y_T - x_T delta <= eta * diag(sigma)
@@ -208,6 +274,7 @@
   #   y_T = vector
   #   X_T = matrix
   #   sigma = covariance matrix of y_T
+  #   linprog = (optional) output of .eta_lp_reusable(X_T, sigma), to be solved again
   # Outputs: list with elements
   #   etaStar   = minimum of linear program
   #   deltaStar = minimizer of linear program
@@ -221,30 +288,16 @@
   #     s.t. C X \leq b
 
   dimDelta = base::dim(X_T)[2] # dimension of delta
-  sdVec = base::sqrt(base::diag(sigma)) # standard deviation of y_T elements
-
-  # Define objective function
-  f = base::c(1, base::rep(0, dimDelta))
-
-  # Define linear constraint
-  C = -base::cbind(sdVec, X_T)
   b = -y_T
 
-  # Define linear program using lpSolveAPI
-  linprog = lpSolveAPI::make.lp(nrow = 0, ncol = base::length(f))
-  lpSolveAPI::set.objfn(linprog, f)
-  for (r in 1:base::dim(C)[1]) {
-    lpSolveAPI::add.constraint(linprog, xt = base::c(C[r,]), type = "<=", rhs = b[r])
-  }
-  lpSolveAPI::set.bounds(linprog, lower = base::rep(-Inf, base::length(f)), columns = 1:base::length(f))
-
-  # Solve linear program using dual simplex
-  lpSolveAPI::lp.control(linprog, sense = "min", simplextype="dual", pivoting = "dantzig", verbose="neutral")
-  error_flag = lpSolveAPI::solve.lpExtPtr(linprog)
+  # Solve linear program using dual simplex (lpSolveAPI)
+  lpSoln = .eta_lp_solve(X_T, sigma, b, linprog = linprog)
+  linprog = lpSoln$linprog
+  error_flag = lpSoln$error_flag
   eta = lpSolveAPI::get.objective(linprog)
   primalSoln = lpSolveAPI::get.primal.solution(linprog)
   delta = primalSoln[(base::length(primalSoln)-dimDelta+1):base::length(primalSoln)]
-  dual = -lpSolveAPI::get.sensitivity.rhs(linprog)$duals[1:base::dim(C)[1]]
+  dual = -lpSolveAPI::get.sensitivity.rhs(linprog)$duals[1:base::length(b)]
 
   # Construct results  list
   results = base::list(eta_star = eta,
@@ -368,19 +421,11 @@
     sigma <- sigma[rowsForARP, rowsForARP]
   }
 
-  .compute_eta <- function(b, f, C) {
-    # Define linear program using lpSolveAPI
-    linprog = lpSolveAPI::make.lp(nrow = 0, ncol = base::length(f))
-    lpSolveAPI::set.objfn(linprog, f)
-    for (r in 1:base::dim(C)[1]) {
-      lpSolveAPI::add.constraint(linprog, xt = base::c(C[r,]), type = "<=", rhs = b[r])
-    }
-    lpSolveAPI::set.bounds(linprog, lower = base::rep(-Inf, base::length(f)), columns = 1:base::length(f))
-    # Solve linear program using dual simplex
-    lpSolveAPI::lp.control(linprog, sense = "min", simplextype="dual", pivoting = "dantzig", verbose="neutral", timeout=10)
-    error_flag = lpSolveAPI::solve.lpExtPtr(linprog)
+  .compute_eta <- function(b, linprog) {
+    # Solve linear program using dual simplex (lpSolveAPI)
+    lpSoln = .eta_lp_solve(X_T, sigma, b, linprog = linprog, timeout=10)
     # Return value of eta
-    base::return(if (error_flag) NA else lpSolveAPI::get.objective(linprog))
+    base::return(if (lpSoln$error_flag) NA else lpSolveAPI::get.objective(lpSoln$linprog))
   }
 
   base::set.seed(seed)
@@ -389,15 +434,12 @@
     eta_vec = matrixStats::rowMaxs(xi.draws)
     base::return(stats::quantile(eta_vec, probs = 1 - hybrid_kappa, names = FALSE))
   } else { # Nuisance parameter case
-    # Compute elements for LP that will be re-used
-    sdVec = base::sqrt(base::diag(sigma))  # standard deviation of y_T elements
-    dimDelta = base::dim(X_T)[2]     # dimension of delta
-    f = base::c(1, base::rep(0, dimDelta)) # Define objective function
-    C = -base::cbind(sdVec, X_T)     # Define linear constraint
+    # Build the LP once; it is re-used for every simulation (only its right-hand side changes)
+    linprog = .eta_lp_reusable(X_T, sigma, timeout=10)
     xi.draws = mvtnorm::rmvnorm(n=sims, sigma=sigma)
 
     # Compute eta for each simulation
-    eta_vec = base::apply(-xi.draws, 1, .compute_eta, f, C)
+    eta_vec = base::apply(-xi.draws, 1, .compute_eta, linprog)
 
     # We compute the 1-kappa quantile of eta_vec and return this value
     base::return(stats::quantile(eta_vec, probs=1-hybrid_kappa, names=FALSE, na.rm=TRUE))
@@ -422,7 +464,8 @@
 
 # ARP FUNCTIONS -------------------------------------------------------
 .lp_conditional_test_fn <- function(theta, y_T, X_T, sigma, alpha,
-                                    hybrid_flag, hybrid_list, rowsForARP = 1:base::length(y_T)) {
+                                    hybrid_flag, hybrid_list, rowsForARP = 1:base::length(y_T),
+                                    lp_env = NULL) {
   # Performs ARP test of moment inequality E[y_T - X_T \delta] <= 0.
   # It returns an indicator for whether the test rejects, as
   # as the maximum statistic and delta.
@@ -446,6 +489,8 @@
   #                     flci_halflength = half-length of FLCI (only if FLCI hybrid)
   # rowsForARP = an index of which rows of Y_T and X_T should be used in the ARP problem.
   # This allows for ARP to be based on a subset of moments used for the FLCI hybrid (e.g. excluding postperiods)
+  # lp_env = (optional) environment created by .ARP_computeCI. It keeps the linear program for
+  # eta, so that it is built at the first value of theta and re-used for the rest of the grid.
   #
   # Outputs: list with elements
   #   reject = indicator for wheter test rejects
@@ -468,8 +513,12 @@
   M = base::dim(sigma_ARP)[1]
   k = base::dim(X_T_ARP)[2]
 
-  # Compute eta, and the argmin delta
-  linSoln = .test_delta_lp_fn(y_T = y_T_ARP, X_T = X_T_ARP, sigma = sigma_ARP)
+  # Compute eta, and the argmin delta. X_T_ARP and sigma_ARP are the same for every theta on
+  # the grid of .ARP_computeCI, so the linear program is built once and kept in lp_env.
+  if (base::is.environment(lp_env) && base::is.null(lp_env$linprog)) {
+    lp_env$linprog = .eta_lp_reusable(X_T_ARP, sigma_ARP)
+  }
+  linSoln = .test_delta_lp_fn(y_T = y_T_ARP, X_T = X_T_ARP, sigma = sigma_ARP, linprog = lp_env$linprog)
 
   # Check to see if valid solution to LP obtained
   if (linSoln$error_flag > 0) {
@@ -685,13 +734,14 @@
 }
 
 .test_delta_lp_fn_wrapper <- function(theta, y_T, X_T, sigma, alpha,
-                                      hybrid_flag, hybrid_list, rowsForARP = NULL) {
+                                      hybrid_flag, hybrid_list, rowsForARP = NULL, lp_env = NULL) {
   # This function providers a wrapper for the function
   # test_delta_lp_fn. it only returns an indicator for
   # whether the test rejects.
   # This is used by other functions to construct the ARP CIs.
   results = .lp_conditional_test_fn(theta = theta, y_T = y_T, X_T = X_T, sigma = sigma, alpha = alpha,
-                                    hybrid_flag = hybrid_flag, hybrid_list = hybrid_list, rowsForARP = rowsForARP)
+                                    hybrid_flag = hybrid_flag, hybrid_list = hybrid_list, rowsForARP = rowsForARP,
+                                    lp_env = lp_env)
   base::return(results$reject)
 }
 
@@ -740,6 +790,10 @@
                                                     rowsForARP = rowsForARP)
   }
 
+  # The linear program for eta differs across the theta grid only in its right-hand side.
+  # lp_env keeps one program for the whole grid (see .lp_conditional_test_fn).
+  lp_env = base::new.env()
+
   # Define helper function to loop over theta grid
   testTheta <- function(theta) {
     # If FLCI Hybrid, compute dbar
@@ -751,7 +805,8 @@
     # For the FLCI, we compute the modified FLCI vlo, vup inside this function now.
     reject = .test_delta_lp_fn_wrapper(theta = theta, y_T = Y-AGammaInv_one*theta, X_T = AGammaInv_minusOne,
                                        sigma = sigmaY, alpha = alpha,
-                                       hybrid_flag = hybrid_flag, hybrid_list = hybrid_list, rowsForARP = rowsForARP)
+                                       hybrid_flag = hybrid_flag, hybrid_list = hybrid_list, rowsForARP = rowsForARP,
+                                       lp_env = lp_env)
     accept = 1-reject
     base::return(accept)
   }
